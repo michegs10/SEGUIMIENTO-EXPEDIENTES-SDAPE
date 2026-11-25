@@ -1,3 +1,131 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+
+import gspread
+import pandas as pd
+import streamlit as st
+
+
+# =============================================================================
+# CONFIGURACIÓN GENERAL
+# =============================================================================
+APP_VERSION = "1.0.0"
+
+st.set_page_config(
+    page_title="Expedientes por año de creación",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+      .block-container {max-width: 1450px; padding-top: 1.5rem; padding-bottom: 2rem;}
+      .titulo-principal {text-align:center; color:#17324D; font-weight:750; margin-bottom:.2rem;}
+      .subtitulo {text-align:center; color:#718096; margin-bottom:1.5rem;}
+      .barra-azul {background:#287FB4; color:white; text-align:center; font-weight:750;
+        padding:9px 12px; border-radius:7px 7px 0 0; margin-top:8px;}
+      div[data-testid="stMetric"] {background:#FFFFFF; border:1px solid #D9E2EC;
+        border-bottom:4px solid #287FB4; border-radius:9px; padding:12px 15px;}
+      div[data-testid="stTabs"] button {font-weight:600;}
+      .nota {font-size:0.86rem; color:#687A8D;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# =============================================================================
+# CONEXIÓN DIRECTA A GOOGLE SHEETS
+# =============================================================================
+@st.cache_data(ttl=120, show_spinner=False)
+def cargar_google_sheets(
+    spreadsheet_id: str,
+    nombre_pestana: str,
+    huella_credenciales: str,
+) -> pd.DataFrame:
+    """Lee una pestaña privada de Google Sheets con una cuenta de servicio.
+
+    Las credenciales se leen desde st.secrets. No se guardan en este archivo
+    ni en el repositorio de GitHub. La huella solo interviene en la caché.
+    """
+    del huella_credenciales
+    credenciales = dict(st.secrets["gcp_service_account"])
+    cliente = gspread.service_account_from_dict(credenciales)
+    hoja = cliente.open_by_key(spreadsheet_id).worksheet(nombre_pestana)
+    valores = hoja.get_all_values()
+
+    if not valores:
+        return pd.DataFrame()
+
+    encabezados = []
+    usados: dict[str, int] = {}
+    for indice, valor in enumerate(valores[0], start=1):
+        nombre = str(valor).strip() or f"Columna_{indice}"
+        usados[nombre] = usados.get(nombre, 0) + 1
+        if usados[nombre] > 1:
+            nombre = f"{nombre}_{usados[nombre]}"
+        encabezados.append(nombre)
+
+    filas = valores[1:]
+    return pd.DataFrame(filas, columns=encabezados)
+
+
+# =============================================================================
+# FUNCIONES DE NORMALIZACIÓN Y ANÁLISIS
+# =============================================================================
+CATEGORIA_SIN_RESOLUCION = "SIN_RESOLUCION"
+CATEGORIA_CON_RESOLUCION = "CON_RESOLUCION"
+CATEGORIA_NO_CLASIFICADO = "NO_CLASIFICADO"
+
+COLUMNAS_SALIDA = [
+    "Expediente",
+    "Fecha de creación",
+    "Año",
+    "Procedimiento",
+    "Equipo",
+    "Estado",
+    "Categoría de estado",
+]
+
+
+def normalizar_texto(valor: object) -> str:
+    if valor is None or pd.isna(valor):
+        return ""
+    texto = str(valor).strip().upper()
+    texto = unicodedata.normalize("NFKD", texto)
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    texto = re.sub(r"[^A-Z0-9]+", " ", texto)
+    return re.sub(r"\s+", " ", texto).strip()
+
+
+def clasificar_estado(valor: object) -> str:
+    """Clasifica los estados de acuerdo con las reglas del ejercicio."""
+    estado = normalizar_texto(valor)
+    if not estado:
+        return CATEGORIA_NO_CLASIFICADO
+
+    # Regla expresa: permanece en Sin Resolución aunque incluya la palabra resolución.
+    if re.search(r"\bSUSPENDIDO\s+CON\s+RESOLUCION\b", estado):
+        return CATEGORIA_SIN_RESOLUCION
+
+    if re.search(r"\b(?:CON\s+)?RESOLUCION\s+(?:EMITIDA|CONSENTIDA)\b", estado):
+        return CATEGORIA_CON_RESOLUCION
+
+    if re.search(r"\b(?:CON\s+)?FICHA\s+TECNICA\b", estado):
+        return CATEGORIA_SIN_RESOLUCION
+
+    if re.search(r"\b(?:EN\s+)?TRAMITE\b", estado):
+        return CATEGORIA_SIN_RESOLUCION
+
+    if re.search(r"\bGENERADO\b", estado):
+        return CATEGORIA_SIN_RESOLUCION
+
 except Exception as exc:
     st.error(
         "No se pudo conectar con Google Sheets. Revisa que el ID sea correcto, que exista la pestaña "
