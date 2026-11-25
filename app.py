@@ -1,0 +1,731 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+
+import gspread
+import pandas as pd
+import streamlit as st
+
+
+# =============================================================================
+# CONFIGURACIÓN GENERAL
+# =============================================================================
+APP_VERSION = "1.13.0"
+
+st.set_page_config(
+    page_title="Expedientes por año de creación",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+      .block-container {max-width: 1450px; padding-top: 1.5rem; padding-bottom: 2rem;}
+      .titulo-principal {text-align:center; color:#17324D; font-weight:750; margin-bottom:.2rem;}
+      .subtitulo {text-align:center; color:#718096; margin-bottom:1.5rem;}
+      .barra-azul {background:#287FB4; color:white; text-align:center; font-weight:750;
+        padding:9px 12px; border-radius:7px 7px 0 0; margin-top:8px;}
+      div[data-testid="stMetric"] {background:#FFFFFF; border:1px solid #D9E2EC;
+        border-bottom:4px solid #287FB4; border-radius:9px; padding:12px 15px;}
+      div[data-testid="stTabs"] button {font-weight:600;}
+      .nota {font-size:0.86rem; color:#687A8D; margin-top: 0.25rem; margin-bottom: 0.5rem;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# =============================================================================
+# CONEXIÓN DIRECTA A GOOGLE SHEETS
+# =============================================================================
+@st.cache_data(ttl=120, show_spinner=False)
+def cargar_google_sheets(
+    spreadsheet_id: str,
+    nombre_pestana: str,
+    huella_credenciales: str,
+) -> pd.DataFrame:
+    """Lee una pestaña privada de Google Sheets con una cuenta de servicio."""
+    del huella_credenciales
+    credenciales = dict(st.secrets["gcp_service_account"])
+    cliente = gspread.service_account_from_dict(credenciales)
+    hoja = cliente.open_by_key(spreadsheet_id).worksheet(nombre_pestana)
+    valores = hoja.get_all_values()
+
+    if not valores:
+        return pd.DataFrame()
+
+    encabezados = []
+    usados: dict[str, int] = {}
+    for indice, valor in enumerate(valores[0], start=1):
+        nombre = str(valor).strip() or f"Columna_{indice}"
+        usados[nombre] = usados.get(nombre, 0) + 1
+        if usados[nombre] > 1:
+            nombre = f"{nombre}_{usados[nombre]}"
+        encabezados.append(nombre)
+
+    filas = valores[1:]
+    return pd.DataFrame(filas, columns=encabezados)
+
+
+# =============================================================================
+# FUNCIONES DE NORMALIZACIÓN Y ANÁLISIS
+# =============================================================================
+COLUMNAS_SALIDA = [
+    "Expediente",
+    "Fecha de creación",
+    "Fecha de cierre",
+    "Año",
+    "Procedimiento",
+    "Equipo",
+    "Estado",
+    "Estado normalizado",
+]
+
+NOMBRES_MESES = {
+    1: "01 - Enero",
+    2: "02 - Febrero",
+    3: "03 - Marzo",
+    4: "04 - Abril",
+    5: "05 - Mayo",
+    6: "06 - Junio",
+    7: "07 - Julio",
+    8: "08 - Agosto",
+    9: "09 - Septiembre",
+    10: "10 - Octubre",
+    11: "11 - Noviembre",
+    12: "12 - Diciembre",
+}
+
+
+def normalizar_texto(valor: object) -> str:
+    if valor is None or pd.isna(valor):
+        return ""
+    texto = str(valor).strip().upper()
+    texto = unicodedata.normalize("NFKD", texto)
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    texto = re.sub(r"[^A-Z0-9]+", " ", texto)
+    return re.sub(r"\s+", " ", texto).strip()
+
+
+def es_estado_archivado(estado_nombre: str) -> bool:
+    """Retorna True si el estado corresponde a ARCHIVADO (o variantes)."""
+    return bool(re.search(r"\bARCHIVAD[OA]S?\b", normalizar_texto(estado_nombre)))
+
+
+def es_estado_cerrado(estado_norm: str) -> bool:
+    """Retorna True si el estado indica cierre, archivo o resolución final."""
+    return bool(
+        re.search(
+            r"\b(?:ARCHIVAD[OA]S?|CERRAD[OA]S?|CONCLUID[OA]S?|FINALIZAD[OA]S?|RESUELT[OA]S?|CONSENTID[OA]S?|EMITID[OA]S?)\b",
+            estado_norm,
+        )
+    )
+
+
+def valor_inicial_estado(estado_nombre: str, valor_defecto_global: bool) -> bool:
+    """Por defecto ARCHIVADO inicia desmarcado; los demás siguen el valor global."""
+    if es_estado_archivado(estado_nombre):
+        return False
+    return valor_defecto_global
+
+
+def detectar_columna(columnas: list[str], alias: list[str]) -> str | None:
+    mapa = {normalizar_texto(c): c for c in columnas}
+    for nombre in alias:
+        encontrada = mapa.get(normalizar_texto(nombre))
+        if encontrada is not None:
+            return encontrada
+    return None
+
+
+def detectar_mapeo_columnas(columnas: list[str]) -> dict[str, str | None]:
+    alias = {
+        "expediente": ["expediente", "Expediente", "N° Expediente", "Nro Expediente", "Número de expediente"],
+        "fecha_creacion": ["Fec_Creacion", "Fecha de creación", "Fecha Creacion", "Fec Creacion", "Fecha ingreso"],
+        "fecha_cierre": [
+            "Fec_Cierre",
+            "Fecha de cierre",
+            "Fecha Cierre",
+            "Fec Cierre",
+            "Fecha archivo",
+            "Fecha resolucion",
+            "Fecha de resolución",
+        ],
+        "anio_creacion": ["Año de creación", "Año Creacion", "Anio", "Año"],
+        "procedimiento": [
+            "tramite_inicio",
+            "tramite inicio",
+            "Procedimiento",
+            "Tipo de procedimiento",
+            "Nombre del procedimiento",
+            "Trámite",
+            "Tramite",
+        ],
+        "equipo": ["equipo", "Equipo", "Brigada", "Equipo de trabajo", "Responsable técnico", "Área", "Area"],
+        "estado": ["estado", "Estado", "Estado actual", "Situación", "Situacion"],
+    }
+    return {campo: detectar_columna(columnas, nombres) for campo, nombres in alias.items()}
+
+
+def sugerir_columna_equipo(
+    origen: pd.DataFrame,
+    columnas: list[str],
+    col_expediente: str | None,
+    col_estado: str | None,
+    col_procedimiento: str | None,
+    candidata_actual: str | None,
+) -> str | None:
+    """Sugiere una columna para Equipo / Brigada evitando Estado, Procedimiento, Expediente o IDs únicos."""
+    prohibidas = {c for c in (col_expediente, col_estado, col_procedimiento) if c}
+
+    if candidata_actual and candidata_actual not in prohibidas:
+        serie_cand = origen[candidata_actual].fillna("").astype(str).str.strip()
+        no_vacios = serie_cand[serie_cand.ne("")]
+        if no_vacios.empty or no_vacios.nunique() < max(len(no_vacios), 2):
+            return candidata_actual
+
+    total_filas = max(len(origen), 1)
+    for col in columnas:
+        if col in prohibidas:
+            continue
+        serie_norm = origen[col].fillna("").astype(str).str.strip()
+        no_vacios = serie_norm[serie_norm.ne("")]
+        if no_vacios.empty:
+            continue
+        unicos = no_vacios.nunique()
+        if unicos < len(no_vacios) and (unicos / total_filas) < 0.5:
+            return col
+
+    return None
+
+
+def sugerir_columna_procedimiento(
+    origen: pd.DataFrame,
+    columnas: list[str],
+    col_expediente: str | None,
+    col_equipo: str | None,
+    col_estado: str | None,
+    candidata_actual: str | None,
+) -> str | None:
+    """Sugiere una columna para Procedimiento evitando Expediente, Equipo/Brigada, Estado e IDs únicos."""
+    prohibidas = {c for c in (col_expediente, col_equipo, col_estado) if c}
+
+    if candidata_actual and candidata_actual not in prohibidas:
+        serie_cand = origen[candidata_actual].fillna("").astype(str).str.strip()
+        no_vacios = serie_cand[serie_cand.ne("")]
+        if no_vacios.empty or no_vacios.nunique() < max(len(no_vacios), 2):
+            return candidata_actual
+
+    total_filas = max(len(origen), 1)
+    for col in columnas:
+        if col in prohibidas:
+            continue
+        serie_norm = origen[col].fillna("").astype(str).str.strip()
+        no_vacios = serie_norm[serie_norm.ne("")]
+        if no_vacios.empty:
+            continue
+        unicos = no_vacios.nunique()
+        if unicos < len(no_vacios) and (unicos / total_filas) < 0.5:
+            return col
+
+    return None
+
+
+def preparar_datos(
+    origen: pd.DataFrame,
+    mapeo: dict[str, str | None],
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    if origen.empty:
+        return pd.DataFrame(columns=COLUMNAS_SALIDA), {
+            "filas_origen": 0,
+            "duplicados_expediente": 0,
+            "fechas_invalidas": 0,
+            "sin_anio": 0,
+        }
+
+    requeridas = ["expediente", "equipo", "estado"]
+    faltantes = [campo for campo in requeridas if not mapeo.get(campo)]
+    if faltantes:
+        raise ValueError("No se identificó la(s) columna(s): " + ", ".join(faltantes))
+    if not mapeo.get("fecha_creacion") and not mapeo.get("anio_creacion"):
+        raise ValueError("Se necesita una columna Fecha de creación o Año de creación.")
+
+    def serie(campo: str) -> pd.Series:
+        columna = mapeo.get(campo)
+        if columna and columna in origen.columns:
+            return origen[columna].copy()
+        return pd.Series([""] * len(origen), index=origen.index, dtype="object")
+
+    salida = pd.DataFrame(index=origen.index)
+    salida["Expediente"] = serie("expediente").fillna("").astype(str).str.strip()
+    salida["Procedimiento"] = (
+        serie("procedimiento").fillna("").astype(str).str.strip().replace("", "SIN ESPECIFICAR")
+    )
+    salida["Equipo"] = serie("equipo").fillna("").astype(str).str.strip().replace("", "SIN EQUIPO")
+    salida["Estado"] = serie("estado").fillna("").astype(str).str.strip().replace("", "SIN ESTADO")
+
+    if mapeo.get("fecha_creacion"):
+        fechas = pd.to_datetime(
+            serie("fecha_creacion"), errors="coerce", dayfirst=True, format="mixed"
+        )
+    else:
+        fechas = pd.Series(pd.NaT, index=origen.index, dtype="datetime64[ns]")
+
+    if mapeo.get("fecha_cierre"):
+        fechas_cierre = pd.to_datetime(
+            serie("fecha_cierre"), errors="coerce", dayfirst=True, format="mixed"
+        )
+    else:
+        fechas_cierre = pd.Series(pd.NaT, index=origen.index, dtype="datetime64[ns]")
+
+    salida["Fecha de creación"] = fechas
+    salida["Fecha de cierre"] = fechas_cierre
+
+    if mapeo.get("anio_creacion"):
+        anios_raw = serie("anio_creacion").astype(str).str.extract(r"((?:19|20)\d{2})", expand=False)
+        anios_aux = pd.to_numeric(anios_raw, errors="coerce")
+    else:
+        anios_aux = pd.Series(float("nan"), index=origen.index)
+
+    salida["Año"] = fechas.dt.year.fillna(anios_aux)
+    salida["Estado normalizado"] = salida["Estado"].map(normalizar_texto)
+
+    filas_origen = len(salida)
+    salida = salida[salida["Expediente"].ne("")].copy()
+
+    fechas_invalidas = int(salida["Fecha de creación"].isna().sum()) if mapeo.get("fecha_creacion") else 0
+
+    duplicados = int(salida["Expediente"].duplicated(keep="last").sum())
+    if duplicados:
+        salida = salida.drop_duplicates(subset=["Expediente"], keep="last")
+
+    sin_anio = int(salida["Año"].isna().sum())
+    salida = salida.dropna(subset=["Año"]).copy()
+    salida["Año"] = salida["Año"].astype(int)
+    salida = salida.sort_values(["Año", "Expediente"], ascending=[True, True]).reset_index(drop=True)
+    salida = salida[COLUMNAS_SALIDA]
+
+    calidad = {
+        "filas_origen": filas_origen,
+        "duplicados_expediente": duplicados,
+        "fechas_invalidas": fechas_invalidas,
+        "sin_anio": sin_anio,
+    }
+    return salida, calidad
+
+
+def construir_matriz(datos: pd.DataFrame, dimension: str) -> pd.DataFrame:
+    if dimension not in {"Procedimiento", "Equipo", "Estado"}:
+        raise ValueError("La dimensión debe ser Procedimiento, Equipo o Estado.")
+    if datos.empty:
+        return pd.DataFrame()
+
+    base = datos.copy()
+    base[dimension] = base[dimension].replace("", "SIN ESPECIFICAR")
+    matriz = pd.pivot_table(
+        base,
+        index=dimension,
+        columns="Año",
+        values="Expediente",
+        aggfunc=pd.Series.nunique,
+        fill_value=0,
+    )
+    matriz = matriz.reindex(sorted(matriz.columns), axis=1)
+    matriz["TOTAL"] = matriz.sum(axis=1).astype(int)
+
+    orden_alfabetico = sorted(
+        matriz.index,
+        key=lambda val: (normalizar_texto(val), str(val).upper()),
+    )
+    matriz = matriz.reindex(orden_alfabetico)
+
+    total = matriz.sum(axis=0).to_frame().T
+    total.index = ["TOTAL GENERAL"]
+    total = total.astype(int)
+    resultado = pd.concat([matriz.astype(int), total], axis=0)
+    resultado.index.name = dimension
+    return resultado
+
+
+def construir_resumen_mensual(
+    datos_universo: pd.DataFrame,
+    anio_seleccionado: int,
+    tiene_columna_cierre: bool,
+) -> tuple[pd.DataFrame, str]:
+    """Construye tabla mensual (Enero a Diciembre) de expedientes creados y cerrados."""
+    creados_anio = datos_universo[datos_universo["Año"] == anio_seleccionado]
+    serie_creados_mes = creados_anio["Fecha de creación"].dt.month.dropna().astype(int)
+    conteo_creados = creados_anio.assign(_mes=creados_anio["Fecha de creación"].dt.month).dropna(subset=["_mes"])
+    conteo_creados["_mes"] = conteo_creados["_mes"].astype(int)
+    creados_por_mes = conteo_creados.groupby("_mes")["Expediente"].nunique()
+
+    if tiene_columna_cierre and datos_universo["Fecha de cierre"].notna().any():
+        cerrados_df = datos_universo[datos_universo["Fecha de cierre"].dt.year == anio_seleccionado].copy()
+        cerrados_df["_mes"] = cerrados_df["Fecha de cierre"].dt.month.astype(int)
+        cerrados_por_mes = cerrados_df.groupby("_mes")["Expediente"].nunique()
+        modo_cierre = "Por fecha de cierre configurada"
+    else:
+        mascara_cerrados = datos_universo["Estado normalizado"].map(es_estado_cerrado)
+        cerrados_df = datos_universo[
+            mascara_cerrados & (datos_universo["Año"] == anio_seleccionado)
+        ].copy()
+        cerrados_df["_mes"] = cerrados_df["Fecha de creación"].dt.month.astype(int)
+        cerrados_por_mes = cerrados_df.groupby("_mes")["Expediente"].nunique()
+        modo_cierre = "Estimado por estado cerrado/archivado/resuelto y fecha de creación"
+
+    filas = []
+    total_creados = 0
+    total_cerrados = 0
+    for mes_num, mes_nombre in NOMBRES_MESES.items():
+        cant_creados = int(creados_por_mes.get(mes_num, 0))
+        cant_cerrados = int(cerrados_por_mes.get(mes_num, 0))
+        balance = cant_creados - cant_cerrados
+        total_creados += cant_creados
+        total_cerrados += cant_cerrados
+        filas.append(
+            {
+                "Mes": mes_nombre,
+                "Expedientes creados": cant_creados,
+                "Expedientes cerrados": cant_cerrados,
+                "Diferencia (Creados - Cerrados)": balance,
+            }
+        )
+
+    filas.append(
+        {
+            "Mes": "TOTAL AÑO",
+            "Expedientes creados": total_creados,
+            "Expedientes cerrados": total_cerrados,
+            "Diferencia (Creados - Cerrados)": total_creados - total_cerrados,
+        }
+    )
+    return pd.DataFrame(filas), modo_cierre
+
+
+def mostrar_tabla(datos: pd.DataFrame, mensaje_vacio: str, nombre_archivo: str) -> None:
+    if datos.empty:
+        st.info(mensaje_vacio)
+        return
+
+    if isinstance(datos.index, pd.RangeIndex):
+        visible = datos.copy()
+    else:
+        nombre_indice = datos.index.name or "Categoría"
+        visible = datos.rename_axis(nombre_indice).reset_index()
+
+    altura_tabla = min(560, 38 + len(visible) * 35)
+
+    st.dataframe(
+        visible,
+        width="stretch",
+        hide_index=True,
+        height=altura_tabla,
+    )
+
+    csv_bytes = visible.to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        label=f"⬇️ Descargar {nombre_archivo} (.csv)",
+        data=csv_bytes,
+        file_name=f"{nombre_archivo}.csv",
+        mime="text/csv",
+    )
+
+
+def seleccionar_columna(
+    columnas: list[str], sugerida: str | None, clave: str, etiqueta: str, opcional: bool = False
+) -> str | None:
+    opciones = (["— No seleccionar —"] if opcional else []) + columnas
+    indice = opciones.index(sugerida) if sugerida in opciones else 0
+    seleccion = st.selectbox(etiqueta, opciones, index=indice, key=clave)
+    if opcional and seleccion == "— No seleccionar —":
+        return None
+    return seleccion
+
+
+# =============================================================================
+# CABECERA Y CONFIGURACIÓN DE LA HOJA
+# =============================================================================
+st.markdown('<h1 class="titulo-principal">Expedientes por año de creación</h1>', unsafe_allow_html=True)
+st.markdown(
+    '<p class="subtitulo">Análisis por año, procedimiento y equipo · Python + Streamlit + Google Sheets</p>',
+    unsafe_allow_html=True,
+)
+
+with st.sidebar:
+    st.header("Origen de información")
+    st.caption("La información se consulta directamente desde una Hoja de cálculo de Google.")
+
+    try:
+        config_hoja = dict(st.secrets.get("google_sheets", {}))
+    except Exception:
+        config_hoja = {}
+
+    spreadsheet_id = str(config_hoja.get("spreadsheet_id", "")).strip()
+    nombre_pestana = str(config_hoja.get("worksheet", "Datos")).strip()
+
+    if spreadsheet_id:
+        st.success("ID de Google Sheets configurado")
+    else:
+        st.error("Falta configurar google_sheets.spreadsheet_id en Secrets.")
+
+    if "gcp_service_account" not in st.secrets:
+        st.error("Faltan las credenciales de la cuenta de servicio en Secrets.")
+
+    actualizar = st.button("Actualizar datos desde Google Sheets", width="stretch")
+    st.caption("La consulta se almacena en caché durante 2 minutos para reducir lecturas repetidas.")
+
+if actualizar:
+    cargar_google_sheets.clear()
+
+if not spreadsheet_id or not nombre_pestana or "gcp_service_account" not in st.secrets:
+    st.info(
+        "Para iniciar, configura el ID de la hoja, el nombre de la pestaña y las credenciales "
+        "de Google en la sección Secrets de Streamlit Community Cloud."
+    )
+    st.stop()
+
+try:
+    credenciales = dict(st.secrets["gcp_service_account"])
+    huella = hashlib.sha256(json.dumps(credenciales, sort_keys=True).encode("utf-8")).hexdigest()
+    with st.spinner("Conectando con Google Sheets y leyendo los registros..."):
+        raw = cargar_google_sheets(spreadsheet_id, nombre_pestana, huella)
+    st.sidebar.success(f"Lectura completada: {len(raw):,} filas de Google Sheets.")
+except Exception as exc:
+    st.error(
+        "No se pudo conectar con Google Sheets. Revisa que el ID sea correcto, que exista la pestaña "
+        "indicada y que hayas compartido la hoja con el correo de la cuenta de servicio como Lector. "
+        f"Detalle técnico: {type(exc).__name__}."
+    )
+    st.stop()
+
+if raw.empty:
+    st.warning("La pestaña configurada no contiene registros. Verifica la primera fila de encabezados y los datos.")
+    st.stop()
+
+
+# =============================================================================
+# RELACIÓN DE COLUMNAS DE GOOGLE SHEETS CON LOS CAMPOS DEL PANEL
+# =============================================================================
+columnas = [str(columna) for columna in raw.columns]
+sugerencias = detectar_mapeo_columnas(columnas)
+sugerencias["equipo"] = sugerir_columna_equipo(
+    raw,
+    columnas,
+    sugerencias["expediente"],
+    sugerencias["estado"],
+    sugerencias["procedimiento"],
+    sugerencias["equipo"],
+)
+sugerencias["procedimiento"] = sugerir_columna_procedimiento(
+    raw,
+    columnas,
+    sugerencias["expediente"],
+    sugerencias["equipo"],
+    sugerencias["estado"],
+    sugerencias["procedimiento"],
+)
+expandir_mapeo = sugerencias["procedimiento"] is None or sugerencias["equipo"] is None
+
+with st.sidebar.expander("Configurar columnas del origen", expanded=expandir_mapeo):
+    st.caption("El panel intenta reconocer los encabezados automáticamente. Puedes corregirlos aquí.")
+    col_exp = seleccionar_columna(columnas, sugerencias["expediente"], "map_exp_v2", "Expediente")
+    col_fecha = seleccionar_columna(columnas, sugerencias["fecha_creacion"], "map_fecha_v2", "Fecha de creación", True)
+    col_fecha_cierre = seleccionar_columna(
+        columnas, sugerencias["fecha_cierre"], "map_fecha_cierre_v2", "Fecha de cierre (opcional)", True
+    )
+    col_anio = seleccionar_columna(columnas, sugerencias["anio_creacion"], "map_anio_v2", "Año de creación (alternativo)", True)
+    col_equipo = seleccionar_columna(columnas, sugerencias["equipo"], "map_equipo_v2", "Equipo / Brigada")
+    col_proc = seleccionar_columna(columnas, sugerencias["procedimiento"], "map_proc_v2", "Procedimiento", True)
+    col_estado = seleccionar_columna(columnas, sugerencias["estado"], "map_estado_v2", "Estado")
+
+mapeo = {
+    "expediente": col_exp,
+    "fecha_creacion": col_fecha,
+    "fecha_cierre": col_fecha_cierre,
+    "anio_creacion": col_anio,
+    "procedimiento": col_proc,
+    "equipo": col_equipo,
+    "estado": col_estado,
+}
+
+try:
+    datos, calidad = preparar_datos(raw, mapeo)
+except ValueError as exc:
+    st.error(str(exc))
+    st.info("Abre «Configurar columnas del origen» en el panel izquierdo y relaciona cada campo.")
+    st.stop()
+
+if datos.empty:
+    st.warning("No hay expedientes válidos con identificador y año de creación reconocibles.")
+    st.stop()
+
+if col_proc and len(datos) > 10 and datos["Procedimiento"].nunique() >= len(datos) * 0.9:
+    st.warning(
+        f"⚠️ La columna seleccionada para **Procedimiento** (`{col_proc}`) tiene "
+        f"{datos['Procedimiento'].nunique():,} valores distintos para {len(datos):,} expedientes. "
+        "Verifica en el menú lateral («Configurar columnas del origen») si elegiste la columna correcta."
+    )
+
+
+# =============================================================================
+# FILTROS DINÁMICOS SUPERIORES POR ESTADO
+# =============================================================================
+st.markdown("#### Estado de los expedientes (actualiza dinámicamente todos los cuadros)")
+st.markdown(
+    '<p class="nota">Selecciona o deselecciona cualquier estado para actualizar al instante '
+    "los cuadros y totales según los estados marcados (<b>ARCHIVADO</b> inicia desmarcado por defecto).</p>",
+    unsafe_allow_html=True,
+)
+
+conteo_estados = datos["Estado"].value_counts()
+lista_estados = list(conteo_estados.index)
+
+if "filtro_version" not in st.session_state:
+    st.session_state["filtro_version"] = 0
+if "filtro_default_all" not in st.session_state:
+    st.session_state["filtro_default_all"] = True
+
+b1, b2, _ = st.columns([1.1, 1.1, 4.8])
+with b1:
+    if st.button("Marcar todos", key="btn_marcar_todos_estados", width="stretch"):
+        st.session_state["filtro_default_all"] = True
+        st.session_state["filtro_version"] += 1
+        st.rerun()
+with b2:
+    if st.button("Desmarcar todos", key="btn_desmarcar_todos_estados", width="stretch"):
+        st.session_state["filtro_default_all"] = False
+        st.session_state["filtro_version"] += 1
+        st.rerun()
+
+version_actual = st.session_state["filtro_version"]
+valor_defecto = st.session_state["filtro_default_all"]
+
+num_cols = 4
+estados_activos: list[str] = []
+for inicio in range(0, len(lista_estados), num_cols):
+    fila_estados = lista_estados[inicio : inicio + num_cols]
+    cols_chk = st.columns(num_cols)
+    for idx, estado_nombre in enumerate(fila_estados):
+        clave_chk = f"chk_v{version_actual}_{idx}_{abs(hash(estado_nombre)) % 10**8}"
+        etiqueta = f"{estado_nombre} ({int(conteo_estados[estado_nombre]):,})"
+        valor_chk = valor_inicial_estado(estado_nombre, valor_defecto)
+        marcado = cols_chk[idx].checkbox(etiqueta, value=valor_chk, key=clave_chk)
+        if marcado:
+            estados_activos.append(estado_nombre)
+
+filtrados = datos.loc[datos["Estado"].isin(estados_activos)].copy()
+
+if calidad["duplicados_expediente"]:
+    st.warning(
+        f"Se detectaron {calidad['duplicados_expediente']:,} filas duplicadas por expediente. "
+        "Para evitar el doble conteo, se conservó la última aparición de cada expediente."
+    )
+if calidad["fechas_invalidas"] or calidad["sin_anio"]:
+    st.warning(
+        f"Hay {calidad['fechas_invalidas']:,} fechas no interpretables y "
+        f"{calidad['sin_anio']:,} registros sin año. Esos registros no participan en los reportes."
+    )
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Expedientes del origen", f"{len(datos):,}")
+m2.metric("Expedientes filtrados", f"{len(filtrados):,}")
+m3.metric("Años identificados", f"{filtrados['Año'].nunique():,}")
+m4.metric("Procedimientos", f"{filtrados['Procedimiento'].nunique():,}")
+
+
+# =============================================================================
+# PESTAÑAS DEL PANEL
+# =============================================================================
+tab_resumen, tab_procedimiento, tab_equipos, tab_mensual = st.tabs(
+    [
+        "📊 Resumen General",
+        "📋 Por Procedimiento",
+        "🏢 Comparativo por Equipos",
+        "📅 Creados vs. Cerrados (Mensual)",
+    ]
+)
+
+with tab_resumen:
+    st.markdown(
+        f'<div class="barra-azul">RESUMEN GENERAL POR ESTADO Y AÑO DE GENERACIÓN: {len(filtrados):,}</div>',
+        unsafe_allow_html=True,
+    )
+    matriz_resumen_general = construir_matriz(filtrados, "Estado")
+    mostrar_tabla(
+        matriz_resumen_general,
+        "No hay expedientes para los estados seleccionados.",
+        "resumen_general_estado_anio",
+    )
+
+with tab_procedimiento:
+    st.markdown(
+        f'<div class="barra-azul">EXPEDIENTES POR PROCEDIMIENTO Y AÑO: {len(filtrados):,}</div>',
+        unsafe_allow_html=True,
+    )
+    matriz_procedimiento = construir_matriz(filtrados, "Procedimiento")
+    mostrar_tabla(
+        matriz_procedimiento,
+        "No hay expedientes para los estados seleccionados.",
+        "expedientes_por_procedimiento",
+    )
+
+with tab_equipos:
+    st.markdown(
+        f'<div class="barra-azul">COMPARATIVO DE EXPEDIENTES POR EQUIPO Y AÑO: {len(filtrados):,}</div>',
+        unsafe_allow_html=True,
+    )
+    matriz_equipos = construir_matriz(filtrados, "Equipo")
+    mostrar_tabla(
+        matriz_equipos,
+        "No hay expedientes para los estados seleccionados.",
+        "expedientes_por_equipo",
+    )
+
+with tab_mensual:
+    anios_disponibles = sorted(datos["Año"].unique().tolist(), reverse=True)
+    col_sel_anio, col_info_mensual = st.columns([1.4, 4.6])
+    with col_sel_anio:
+        anio_mensual = st.selectbox(
+            "Selecciona el año",
+            options=anios_disponibles,
+            index=0,
+            key="anio_creados_cerrados_mensual",
+        )
+
+    matriz_mensual, criterio_cierre = construir_resumen_mensual(
+        datos,
+        anio_seleccionado=int(anio_mensual),
+        tiene_columna_cierre=bool(col_fecha_cierre),
+    )
+    total_creados_sel = int(matriz_mensual.loc[matriz_mensual["Mes"] == "TOTAL AÑO", "Expedientes creados"].iloc[0])
+    total_cerrados_sel = int(matriz_mensual.loc[matriz_mensual["Mes"] == "TOTAL AÑO", "Expedientes cerrados"].iloc[0])
+
+    with col_info_mensual:
+        st.markdown(
+            f'<p class="nota">Criterio de cerrados: <b>{criterio_cierre}</b>. '
+            "Si tu hoja tiene columna de fecha de cierre, puedes seleccionarla en "
+            "<i>Configurar columnas del origen → Fecha de cierre (opcional)</i>.</p>",
+            unsafe_allow_html=True,
+        )
+
+    st.markdown(
+        f'<div class="barra-azul">EXPEDIENTES CREADOS VS. CERRADOS POR MES ({anio_mensual}) · '
+        f"CREADOS: {total_creados_sel:,} | CERRADOS: {total_cerrados_sel:,}</div>",
+        unsafe_allow_html=True,
+    )
+    mostrar_tabla(
+        matriz_mensual,
+        f"No hay registros mensuales para el año {anio_mensual}.",
+        f"expedientes_creados_cerrados_mensual_{anio_mensual}",
+    )
+
+st.divider()
+st.caption(
+    f"Versión {APP_VERSION} · Fuente: Google Sheets · "
+    "Incluye resumen mensual de expedientes creados y cerrados."
+)
